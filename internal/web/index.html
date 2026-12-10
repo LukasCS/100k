@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>100k: a Go lobby server, live</title>
+<style>
+  :root { --bg:#0f1115; --panel:#171a21; --line:#2a2f3a; --text:#e8eaf0; --muted:#9aa3b2;
+          --c1:#4ea1ff; --c2:#ffb547; --c3:#4cd39b; --c4:#ff6b8a; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--text); }
+  main { max-width:1100px; margin:0 auto; padding:24px 16px 48px; }
+  h1 { font-size:24px; margin:0 0 4px; }
+  p.lead { color:var(--muted); margin:0 0 18px; }
+  .mode { display:inline-block; padding:2px 8px; border-radius:10px; font-size:12px; background:var(--line); color:var(--muted); margin-left:8px; vertical-align:middle; }
+  .tiles { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; margin-bottom:16px; }
+  .tile { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px 12px; }
+  .tile .k { color:var(--muted); font-size:12px; }
+  .tile .v { font-size:22px; font-variant-numeric:tabular-nums; }
+  .charts { display:grid; grid-template-columns:repeat(auto-fit,minmax(340px,1fr)); gap:12px; }
+  figure { margin:0; background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px 12px; }
+  figcaption { font-size:13px; color:var(--muted); margin-bottom:6px; }
+  figcaption b { color:var(--text); font-weight:600; }
+  canvas { width:100%; height:180px; display:block; }
+  .legend span { margin-right:12px; } .dot { display:inline-block; width:9px; height:9px; border-radius:50%; margin-right:4px; }
+  section.you { margin-top:16px; background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px; }
+  button { background:var(--c1); color:#06121f; border:0; border-radius:6px; padding:7px 12px; font-weight:600; cursor:pointer; }
+  button:disabled { opacity:.5; cursor:default; }
+  input { background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:6px 8px; }
+  #log { font:12px/1.4 ui-monospace, Consolas, monospace; color:var(--muted); max-height:140px; overflow:auto; margin-top:8px; white-space:pre-wrap; }
+  footer { color:var(--muted); font-size:12px; margin-top:18px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>100k <span class="mode" id="mode">connecting</span></h1>
+  <p class="lead" id="lead">A game lobby server written in Go. Every player is one WebSocket connection, seated in a room of 8.</p>
+
+  <div class="tiles">
+    <div class="tile"><div class="k">Open connections</div><div class="v" id="t-conns">-</div></div>
+    <div class="tile"><div class="k">Most at once</div><div class="v" id="t-peak">-</div></div>
+    <div class="tile"><div class="k">Rooms</div><div class="v" id="t-rooms">-</div></div>
+    <div class="tile"><div class="k">Server memory (RSS)</div><div class="v" id="t-rss">-</div></div>
+    <div class="tile"><div class="k">Memory per connection</div><div class="v" id="t-per">-</div></div>
+    <div class="tile"><div class="k">Round trip p99</div><div class="v" id="t-p99">-</div></div>
+  </div>
+
+  <div class="charts">
+    <figure><figcaption><b>Connections</b> open on the server</figcaption><canvas id="c-conns"></canvas></figure>
+    <figure><figcaption><b>Memory</b>, MB <span class="legend"><span><i class="dot" style="background:var(--c2)"></i>RSS</span><span><i class="dot" style="background:var(--c3)"></i>Go heap</span></span></figcaption><canvas id="c-mem"></canvas></figure>
+    <figure><figcaption><b>Round trip</b> of a ping, ms <span class="legend"><span><i class="dot" style="background:var(--c1)"></i>p50</span><span><i class="dot" style="background:var(--c4)"></i>p99</span></span></figcaption><canvas id="c-lat"></canvas></figure>
+    <figure><figcaption><b>Messages</b> per second <span class="legend"><span><i class="dot" style="background:var(--c3)"></i>in</span><span><i class="dot" style="background:var(--c2)"></i>out</span></span></figcaption><canvas id="c-msgs"></canvas></figure>
+  </div>
+
+  <section class="you" id="you" hidden>
+    <b>Join as a player.</b> <span id="you-state" style="color:var(--muted)">Not connected.</span>
+    <div style="margin-top:8px; display:flex; gap:8px; flex-wrap:wrap">
+      <button id="join">Join the lobby</button>
+      <input id="say" placeholder="Say something to your room" maxlength="200" disabled>
+      <button id="send" disabled>Send</button>
+    </div>
+    <div id="log"></div>
+  </section>
+
+  <footer id="foot"></footer>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const fmtInt = (n) => Math.round(n).toLocaleString("en-US");
+const fmtMs = (n) => (n >= 10 ? n.toFixed(0) : n.toFixed(2)) + " ms";
+let samples = [];
+let wsPort = "8080";
+
+function css(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+
+function draw(id, series, opts = {}) {
+  const cv = $(id), dpr = window.devicePixelRatio || 1;
+  const w = cv.clientWidth, h = cv.clientHeight;
+  cv.width = w * dpr; cv.height = h * dpr;
+  const g = cv.getContext("2d"); g.scale(dpr, dpr);
+  g.clearRect(0, 0, w, h);
+  const padL = 52, padB = 18, padT = 6, padR = 6;
+  const pts = samples.length;
+  let max = 0;
+  for (const s of series) for (const v of s.values) if (isFinite(v) && v > max) max = v;
+  if (opts.min && max < opts.min) max = opts.min;
+  if (max === 0) max = 1;
+  const nice = Math.pow(10, Math.floor(Math.log10(max)));
+  max = Math.ceil(max / nice * 1.0001) * nice;
+  g.strokeStyle = css("--line"); g.fillStyle = css("--muted"); g.font = "11px system-ui"; g.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const y = padT + (h - padT - padB) * (1 - i / 4);
+    g.beginPath(); g.moveTo(padL, y); g.lineTo(w - padR, y); g.stroke();
+    const v = max * i / 4;
+    g.fillText(v >= 1000 ? fmtInt(v) : (Math.round(v * 100) / 100).toString(), 4, y + 4);
+  }
+  if (pts > 1) {
+    const t0 = samples[0].t, t1 = samples[pts - 1].t;
+    g.fillText("0 s", padL, h - 4);
+    const span = Math.round((t1 - t0) / 1000) + " s";
+    g.fillText(span, w - padR - g.measureText(span).width, h - 4);
+    for (const s of series) {
+      g.strokeStyle = s.color; g.lineWidth = 2; g.beginPath();
+      let started = false;
+      s.values.forEach((v, i) => {
+        if (!isFinite(v) || (s.skipZero && v === 0)) { started = false; return; }
+        const x = padL + (w - padL - padR) * (samples[i].t - t0) / Math.max(1, t1 - t0);
+        const y = padT + (h - padT - padB) * (1 - v / max);
+        if (!started) { g.moveTo(x, y); started = true; } else g.lineTo(x, y);
+      });
+      g.stroke();
+    }
+  }
+}
+
+function render() {
+  const last = samples[samples.length - 1];
+  if (!last) return;
+  const peak = samples.reduce((m, s) => Math.max(m, s.conns), 0);
+  const atPeak = samples.reduce((b, s) => (s.conns > b.conns ? s : b), samples[0]);
+  $("t-conns").textContent = fmtInt(last.conns);
+  $("t-peak").textContent = fmtInt(peak);
+  $("t-rooms").textContent = fmtInt(last.rooms);
+  $("t-rss").textContent = fmtInt(last.rssMB) + " MB";
+  $("t-per").textContent = atPeak.conns > 0 ? (atPeak.rssMB * 1024 / atPeak.conns).toFixed(1) + " KB" : "-";
+  const withLat = samples.filter((s) => s.pings > 0);
+  const lastLat = withLat[withLat.length - 1];
+  $("t-p99").textContent = lastLat ? fmtMs(lastLat.p99ms) : "-";
+  draw("c-conns", [{ color: css("--c1"), values: samples.map((s) => s.conns) }], { min: 10 });
+  draw("c-mem", [{ color: css("--c2"), values: samples.map((s) => s.rssMB) }, { color: css("--c3"), values: samples.map((s) => s.heapMB) }], { min: 10 });
+  draw("c-lat", [{ color: css("--c1"), values: samples.map((s) => s.p50ms), skipZero: true }, { color: css("--c4"), values: samples.map((s) => s.p99ms), skipZero: true }], { min: 1 });
+  draw("c-msgs", [{ color: css("--c3"), values: samples.map((s) => s.inPerSec) }, { color: css("--c2"), values: samples.map((s) => s.outPerSec) }], { min: 10 });
+  const procs = last.procs > 1 ? last.procs + " server processes sharing one port" : "1 server process";
+  $("foot").textContent = procs + (last.fdLimit ? ", open-file limit " + fmtInt(last.fdLimit) + " per process" : "") +
+    ". Memory per connection = RSS at the busiest second divided by the connections open then.";
+}
+
+async function live() {
+  $("mode").textContent = "live";
+  $("you").hidden = false;
+  setInterval(async () => {
+    try {
+      const r = await fetch("stats", { cache: "no-store" });
+      const j = await r.json();
+      const s = j.sample;
+      if (!samples.length || s.t !== samples[samples.length - 1].t) samples.push(s);
+      if (samples.length > 3600) samples.shift();
+      render();
+    } catch (e) { $("mode").textContent = "server not answering"; }
+  }, 1000);
+}
+
+async function start() {
+  try {
+    const r = await fetch("history", { cache: "no-store" });
+    if (!r.ok) throw new Error(r.status);
+    const j = await r.json();
+    samples = j.samples || []; wsPort = j.wsPort || wsPort;
+    render(); live();
+    return;
+  } catch (e) { /* no server: try a recording */ }
+  try {
+    const r = await fetch("recording.json", { cache: "no-store" });
+    const j = await r.json();
+    samples = j.samples;
+    $("mode").textContent = "recording";
+    $("lead").textContent = j.title || "A recorded run of the Go lobby server.";
+    render();
+  } catch (e) { $("mode").textContent = "no server and no recording"; }
+}
+
+let sock = null;
+function log(line) { const el = $("log"); el.textContent += line + "\n"; el.scrollTop = el.scrollHeight; }
+$("join").onclick = () => {
+  if (sock) { sock.close(); return; }
+  sock = new WebSocket("ws://" + location.hostname + ":" + wsPort + "/ws");
+  let pingTimer = null;
+  sock.onopen = () => {
+    $("join").textContent = "Leave"; $("say").disabled = false; $("send").disabled = false;
+    pingTimer = setInterval(() => sock.send("p " + performance.now()), 2000);
+  };
+  sock.onmessage = (ev) => {
+    const [kind, a, ...rest] = ev.data.split(" ");
+    if (kind === "w") { $("you-state").textContent = "You are player " + a + " in room " + rest[0] + "."; log("joined room " + rest[0]); }
+    else if (kind === "j") log("player " + a + " joined your room");
+    else if (kind === "l") log("player " + a + " left your room");
+    else if (kind === "m") log("player " + a + ": " + rest.join(" "));
+    else if (kind === "o") $("you-state").textContent = $("you-state").textContent.replace(/ Your round trip.*$/, "") + " Your round trip: " + (performance.now() - parseFloat(a)).toFixed(1) + " ms.";
+  };
+  sock.onclose = () => {
+    clearInterval(pingTimer); sock = null;
+    $("join").textContent = "Join the lobby"; $("say").disabled = true; $("send").disabled = true;
+    $("you-state").textContent = "Not connected.";
+  };
+};
+function say() { const t = $("say").value.trim(); if (sock && t) { sock.send("c " + t); log("you: " + t); $("say").value = ""; } }
+$("send").onclick = say;
+$("say").onkeydown = (e) => { if (e.key === "Enter") say(); };
+window.addEventListener("resize", render);
+start();
+</script>
+</body>
+</html>

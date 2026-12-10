@@ -1,0 +1,8 @@
+{
+  "name": "page-check",
+  "private": true,
+  "type": "module",
+  "description": "Runs the graph page's script in jsdom against a recording and against a live server.",
+  "scripts": { "check": "node check.mjs" },
+  "dependencies": { "jsdom": "^27.0.0" }
+}
