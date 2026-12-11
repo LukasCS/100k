@@ -1,20 +1,41 @@
 # 100k
 
-A game lobby server in Go that held **100,000 live WebSocket connections on one machine** for 60 seconds,
-with a live graph of connections, memory and message round trips.
+A game lobby server in Go that held **100,000 live WebSocket connections in one server process** for
+60 seconds, with a live graph of connections, memory and message round trips.
 
 Every player is one WebSocket connection. The server seats players in rooms of 8, tells the room when
 someone joins or leaves, answers pings, and passes chat lines to the other 7 players in the room.
 The WebSocket code is written on Go's standard library only; the project has no Go dependencies.
 
-The page in [`docs/`](docs) plays back the recorded 100,000-player run on any static host.
+The page in [`docs/`](docs) plays back the recorded 100,000-player, one-process run on any static host.
 
-## Measured
+![The graph page playing back the 100,000-player run](docs/graph.png)
 
-All numbers below come from runs of `cmd/check` on one cloud machine: 4 cores (Intel Xeon, 2.3 GHz),
+## Measured on a laptop: 100,000 in one process
+
+`go run ./cmd/check -n 100000 -server-procs 1 -load-procs 1 -src-count 4 -ping 10s -hold 60s`, run on a
+Windows 11 laptop (Intel Core Ultra 9 275HX) in Docker Desktop (Linux 6.18 in WSL 2, Go 1.25.14), the
+container limited to **4 CPUs**, with an open-file limit of 300,000 (`--ulimit nofile=300000:300000`) and
+the source port range 1024 to 65535. The load generator ran in the same container on the same 4 CPUs, over
+the loopback interface. 12 of 12 checks passed. Raw files: [`results/run-laptop-1proc-100000.json`](results/run-laptop-1proc-100000.json)
+and [`docs/recording.json`](docs/recording.json) (the same recording as `results/recording-laptop-1proc-100000.json`).
+
+| Run | Players held | Failed | Server memory (RSS) while holding | Round trip p50 / p99 / max |
+|---|---|---|---|---|
+| 1 server process, laptop | **100,000** for 60 s | 0 | 659 to 684 MB (6.7 to 7.0 KB per player) | 0.84 / 3.13 / 37.75 ms |
+
+- the ramp took 27.6 s; 0 players were dropped; 100,005 goroutines were running;
+- the server received 9,981 messages per second and sent 16,215 per second;
+- 664,035 pings were sent and 664,035 answered; 516,432 of 516,432 chat lines arrived (one process fills
+  every room, so every chat line reaches 7 players);
+- the Go heap was 96 to 211 MB while holding.
+
+## Measured on a cloud machine: limited to 20,000 open files
+
+The first numbers came from runs of `cmd/check` on one cloud machine: 4 cores (Intel Xeon, 2.3 GHz),
 16 GB of memory, Linux 6.18, Go 1.24.7. **The load generator ran on the same machine** and shared the
 same 4 cores, and all traffic went over the loopback interface, not a real network. The raw results are
-in [`results/`](results) and the recording behind the graph page is [`docs/recording.json`](docs/recording.json).
+in [`results/`](results); the recording of the 6-process run is `results/recording-cloud-6proc-100000.json`.
 
 | Run | Players held | Failed | Server memory (RSS) while holding | Round trip p50 / p99 / max |
 |---|---|---|---|---|
@@ -35,9 +56,9 @@ Round trip means: the load generator writes the time into a ping, the server sen
 generator subtracts. The histogram has buckets 5 percent wide and reports the upper edge of the bucket,
 so a true value can be up to 5 percent lower than the number shown.
 
-## Why 6 processes and not 1
+### Why 6 processes there and not 1
 
-This machine allows a process at most **20,000 open files**, and every connection is one open file. The
+The cloud machine allows a process at most **20,000 open files**, and every connection is one open file. The
 limit could not be raised here (the hard limit is set outside the machine, and raising it needs a
 privilege this machine does not give). The third row shows what happens at the limit: one process held
 19,990 players, 10 fewer than the limit because the process keeps a few files of its own open,
@@ -56,8 +77,8 @@ LimitNOFILE=200000            # in a systemd unit
 * hard nofile 200000          # in /etc/security/limits.conf, then log in again
 ```
 
-The server raises its own soft limit to the hard limit when it starts. The one-process run at 100,000
-was **not** measured; the memory per player above suggests about 0.7 GB, but that is an estimate.
+The server raises its own soft limit to the hard limit when it starts. The cloud runs estimated about
+0.7 GB for 100,000 in one process; the laptop run above measured 659 to 684 MB.
 
 The load generator also needs enough source ports: one source address gives about 28,000 ports with
 Linux's default range (`/proc/sys/net/ipv4/ip_local_port_range`), so it uses several addresses from
@@ -127,8 +148,12 @@ server writes to it is closed and counted as a slow drop (0 in every run above).
   `go run ./cmd/check -n 100000 -server-procs 6 -load-procs 6 -src-count 12 -ping 10s -hold 60s`.
 - `node tools/page-check/check.mjs <lobby binary>`: runs the graph page's own script in jsdom, 20 checks,
   once on the recording with no server and once against a running server, where it presses Join, is
-  seated, chats and leaves. jsdom runs the script but draws no pixels; the page has not been checked in
-  a real browser yet.
+  seated, chats and leaves. jsdom runs the script but draws no pixels.
+- `python tools/see_it_run.py` (Docker, Playwright and Chrome): the vet, race tests and both checks above
+  in `golang:1.25-bookworm`, then the page in real Chrome: the recording's tiles, pixels read back from all
+  four charts, and the live page served by the lobby in Docker, where Join seats the Chrome tab as a player
+  (its round trip shown), a chat line is sent and Leave brings the server back to 0 connections. 14 of 14
+  passed on 2026-12-11. `--full` adds the 100,000-player, one-process run (about 2.5 minutes).
 
 ## Layout
 
@@ -140,7 +165,7 @@ internal/ws     WebSocket handshake and frames on the standard library
 internal/lobby  rooms, counters, the graph's history and data endpoints
 internal/hist   lock-free latency histogram
 internal/web    the graph page (the same file as docs/index.html)
-docs/           the page and the recording of the 100,000 run, for a static host
+docs/           the page and the recording of the 100,000, one-process run, for a static host
 tools/page-check  the jsdom check of the page
 ```
 
